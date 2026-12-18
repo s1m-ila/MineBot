@@ -363,7 +363,11 @@ function createHunterAI(bot, options = {}) {
     active: false,
     path: [],
     pathIndex: 0,
-    lastRepathAt: 0
+    lastRepathAt: 0,
+    lastProgressPos: null,
+    lastProgressAt: 0,
+    fallbackYaw: null,
+    blocked: new Map()
   };
 
   let lastKnownHealth = Number.isFinite(bot.health) ? bot.health : null;
@@ -439,6 +443,18 @@ function createHunterAI(bot, options = {}) {
     waterEscape.path = [];
     waterEscape.pathIndex = 0;
     waterEscape.lastRepathAt = 0;
+    waterEscape.lastProgressPos = null;
+    waterEscape.lastProgressAt = 0;
+    waterEscape.fallbackYaw = null;
+    waterEscape.blocked.clear();
+  }
+
+  function getActiveWaterBlockedKeys(now) {
+    if (waterEscape.blocked.size === 0) return null;
+    for (const [k, exp] of waterEscape.blocked.entries()) {
+      if (now >= exp) waterEscape.blocked.delete(k);
+    }
+    return waterEscape.blocked.size > 0 ? new Set(waterEscape.blocked.keys()) : null;
   }
 
   function isBotInWater(myPos) {
@@ -489,6 +505,9 @@ function createHunterAI(bot, options = {}) {
   }
 
   function triggerTrapTurnaround(myPos, now, blockedDir) {
+    // Never trigger trap turnaround while in water — let water escape swim out uninterrupted
+    if (waterEscape.active || isBotInWater(myPos)) return;
+
     const yaw = Number.isFinite(bot.entity.yaw) ? bot.entity.yaw : 0;
     const bx = blockedDir ? blockedDir.x : -Math.sin(yaw);
     const bz = blockedDir ? blockedDir.z : -Math.cos(yaw);
@@ -818,7 +837,7 @@ function createHunterAI(bot, options = {}) {
     bot.setControlState('jump', true);
     jumpCooldownUntil = now + 450;
     setTimeout(() => {
-      if (bot && running) bot.setControlState('jump', false);
+      if (bot && running && !waterEscape.active) bot.setControlState('jump', false);
     }, 240);
   }
 
@@ -891,6 +910,11 @@ function createHunterAI(bot, options = {}) {
   }
 
   function handleStuckCheck(myPos, now, isTryingToMove, onStuck) {
+    if (waterEscape.active || isBotInWater(myPos)) {
+      lastProgressPos = myPos.clone();
+      lastProgressCheckAt = now;
+      return;
+    }
     if (!isTryingToMove || !lastProgressPos) {
       lastProgressPos = myPos.clone();
       lastProgressCheckAt = now;
@@ -959,54 +983,105 @@ function createHunterAI(bot, options = {}) {
     const now = Date.now();
     const eyePos = getEyePos(bot);
 
-    // -2. Fear of water: if currently in water, panic-escape to nearest dry land immediately
+    // -2. Fear of water: panic-escape to nearest dry land WITHOUT triggering trap turnaround
     if (isBotInWater(myPos)) {
       if (!waterEscape.active) {
         waterEscape.active = true;
         waterEscape.path = [];
         waterEscape.pathIndex = 0;
         waterEscape.lastRepathAt = 0;
+        waterEscape.lastProgressPos = myPos.clone();
+        waterEscape.lastProgressAt = now;
+        waterEscape.fallbackYaw = Number.isFinite(bot.entity.yaw) ? bot.entity.yaw : 0;
+        waterEscape.blocked.clear();
+        strafeEscapeUntil = 0;
         clearRoam();
         clearFlee();
         clearTrapEscape();
         console.log('[AI] Я в воде! Срочно выбираюсь на сушу!');
       }
 
-      if (waterEscape.pathIndex >= waterEscape.path.length || now - waterEscape.lastRepathAt > 700) {
+      // Keep dry-land stuck detector reset while swimming
+      lastProgressPos = myPos.clone();
+      lastProgressCheckAt = now;
+
+      if (waterEscape.pathIndex >= waterEscape.path.length || now - waterEscape.lastRepathAt > 1500) {
         const res = findPathToDryLand((p) => bot.blockAt(p), myPos, {
           maxNodes: 600,
-          blockedKeys: getActiveBlockedKeys(now)
+          blockedKeys: getActiveWaterBlockedKeys(now)
         });
         waterEscape.lastRepathAt = now;
         waterEscape.path = res.path;
         waterEscape.pathIndex = 0;
       }
 
-      const dryLook = followPath(waterEscape, myPos, now, true);
-      bot.setControlState('jump', true); // Stay afloat and climb out onto shore
+      // Advance intermediate water waypoints, but keep steering onto the final dry bank until actually dry
+      while (waterEscape.pathIndex < waterEscape.path.length) {
+        const wp = waterEscape.path[waterEscape.pathIndex];
+        const isFinalDry = !wp.swim && waterEscape.pathIndex === waterEscape.path.length - 1;
+        if (isFinalDry) break;
+        const distXZ = Math.hypot(wp.x + 0.5 - myPos.x, wp.z + 0.5 - myPos.z);
+        const dy = Math.abs(wp.standY - myPos.y);
+        if (distXZ < 0.5 && dy < 1.25) {
+          waterEscape.pathIndex++;
+        } else {
+          break;
+        }
+      }
 
-      if (dryLook) {
-        const dx = dryLook.x - eyePos.x;
-        const dz = dryLook.z - eyePos.z;
-        const yaw = Math.hypot(dx, dz) > 0.15 ? Math.atan2(-dx, -dz) : bot.entity.yaw;
-        stepLook(yaw, -0.05, 'combat');
+      if (waterEscape.pathIndex < waterEscape.path.length) {
+        const wp = waterEscape.path[waterEscape.pathIndex];
+        const dx = wp.x + 0.5 - myPos.x;
+        const dz = wp.z + 0.5 - myPos.z;
+        const climbingOut = !wp.swim || wp.standY > myPos.y + 0.1 || wp.jump;
+        // Disable sprint when climbing onto a bank so we don't enter horizontal swim-dive pose
+        steerAlongVector(dx, dz, !climbingOut);
+        bot.setControlState('jump', true);
+
+        const lookIdx = Math.min(waterEscape.pathIndex + 1, waterEscape.path.length - 1);
+        const lookWp = waterEscape.path[lookIdx];
+        const ldx = lookWp.x + 0.5 - eyePos.x;
+        const ldz = lookWp.z + 0.5 - eyePos.z;
+        const yaw = Math.hypot(ldx, ldz) > 0.15 ? Math.atan2(-ldx, -ldz) : bot.entity.yaw;
+        stepLook(yaw, climbingOut ? -0.1 : -0.02, 'combat');
       } else {
-        // Fallback if surrounded by deep water: swim forward trying to reach any shore
+        // Fallback if surrounded by deep water or tall walls: float up and swim along fallbackYaw
+        const fbYaw = waterEscape.fallbackYaw ?? (Number.isFinite(bot.entity.yaw) ? bot.entity.yaw : 0);
+        waterEscape.fallbackYaw = fbYaw;
+        stepLook(fbYaw, -0.05, 'combat');
         bot.setControlState('forward', true);
         bot.setControlState('back', false);
         bot.setControlState('left', false);
         bot.setControlState('right', false);
-        bot.setControlState('sprint', true);
+        bot.setControlState('sprint', false);
+        bot.setControlState('jump', true);
       }
 
-      handleStuckCheck(myPos, now, true, () => {
-        waterEscape.path = [];
-        waterEscape.pathIndex = 0;
-        waterEscape.lastRepathAt = 0;
-      });
+      // Dedicated 3D water progress check (never invokes trapEscape or blacklists shore in tempBlocked)
+      if (!waterEscape.lastProgressPos) {
+        waterEscape.lastProgressPos = myPos.clone();
+        waterEscape.lastProgressAt = now;
+      } else if (now - waterEscape.lastProgressAt >= 1400) {
+        const moved3D = myPos.distanceTo(waterEscape.lastProgressPos);
+        waterEscape.lastProgressPos = myPos.clone();
+        waterEscape.lastProgressAt = now;
+        if (moved3D < 0.18) {
+          if (waterEscape.pathIndex < waterEscape.path.length) {
+            const stuckWp = waterEscape.path[waterEscape.pathIndex];
+            waterEscape.blocked.set(`${stuckWp.x},${stuckWp.y},${stuckWp.z}`, now + 3500);
+          }
+          waterEscape.path = [];
+          waterEscape.pathIndex = 0;
+          waterEscape.lastRepathAt = 0;
+          waterEscape.fallbackYaw = normalizeAngle((waterEscape.fallbackYaw ?? 0) + Math.PI / 2);
+        }
+      }
       return;
     } else if (waterEscape.active) {
       clearWaterEscape();
+      clearTrapEscape();
+      lastProgressPos = myPos.clone();
+      lastProgressCheckAt = now;
       bot.setControlState('jump', false);
       console.log('[AI] Выбрался на сушу!');
     }
